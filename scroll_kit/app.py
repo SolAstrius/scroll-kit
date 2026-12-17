@@ -145,11 +145,12 @@ def serve(resolver: Resolver) -> FastAPI:
         return JSONResponse(status_code=202, content=j.as_dict(), headers={"Retry-After": "5"})
 
     @r.post("/maintenance/{task}", status_code=202)
-    async def maintenance(task: str, force: bool = False, limit: int | None = Query(None, ge=1)) -> dict[str, Any]:
+    async def maintenance(task: str, force: bool = False, limit: int | None = Query(None, ge=1),
+                          concurrency: int | None = Query(None, ge=1, le=32)) -> dict[str, Any]:
         if task == "rebuild":
-            work = lambda p: resolver.rebuild(force=force, limit=limit, progress=p)  # noqa: E731
+            work = lambda p: resolver.rebuild(force=force, limit=limit, progress=p, concurrency=concurrency)  # noqa: E731
         elif task == "verify":
-            work = lambda p: resolver.verify(limit=limit, progress=p)  # noqa: E731
+            work = lambda p: resolver.verify(limit=limit, progress=p, concurrency=concurrency)  # noqa: E731
         else:
             raise NotSupported(f"no maintenance task {task!r}; rebuild or verify")
         resolver.meta_prefix()  # refuse now rather than inside the job

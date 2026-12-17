@@ -19,6 +19,10 @@ class KitSettings(BaseSettings):
     s3_endpoint: str | None = None
     s3_presign_expiry: int = 7 * 86400
     s3_pool_workers: int = 16
+    #: Records a rebuild or verify pass works on at once. Each one streams its
+    #: held objects back from S3 to hash them, so this is the pass's read
+    #: parallelism; keep it well under s3_pool_workers, which live traffic shares.
+    maintenance_concurrency: int = 4
 
     library_url: str = "http://library-svc:8080"
     library_token: str | None = None

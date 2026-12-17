@@ -236,6 +236,33 @@ async def test_rebuild_pass():
     assert rep.counts["rebuilt"] == 2 and up.calls == 2
 
 
+async def test_rebuild_and_verify_run_records_side_by_side():
+    r, _ = make()
+    names = [f"N{i:02d}" for i in range(9)]
+    for n in names:
+        await r.ensure(r.parse(n))
+    live, peak = 0, 0
+    describe = r.describe
+
+    async def slow_describe(urn, meta):
+        nonlocal live, peak
+        live += 1
+        peak = max(peak, live)
+        await asyncio.sleep(0.01)
+        live -= 1
+        return await describe(urn, meta)
+
+    r.describe = slow_describe
+    ToyResolver.meta_version = 3
+    try:
+        rep = await r.rebuild(concurrency=3)
+    finally:
+        ToyResolver.meta_version = 1
+    assert rep.counts == {"seen": 9, "rebuilt": 9} and peak == 3
+    rep = await r.verify(concurrency=4)
+    assert rep.counts["records"] == 9 and rep.counts["ok"] == rep.counts["objects"]
+
+
 # --- the contract --------------------------------------------------------------
 
 

@@ -33,6 +33,8 @@ if TYPE_CHECKING:
 log = logging.getLogger("scroll_kit.store")
 
 CHUNK = 1024 * 1024
+#: Read size when hashing a stored object back: fewer, larger reads.
+DIGEST_CHUNK = 8 * 1024 * 1024
 
 #: Bytes held in memory before a multipart part goes up: the whole memory cost
 #: of a spooled download, whatever the file's size. Fixed for every non-final
@@ -316,6 +318,25 @@ class S3Store(Store):
                 yield block
         finally:
             body.close()
+
+    async def digest(self, key: str) -> Digests:
+        """Read and hash in one worker thread: no event-loop hop per chunk, and the
+        hashing (which releases the GIL) never stalls the loop."""
+        def run() -> Digests:
+            try:
+                body = self._client.get_object(Bucket=self.bucket, Key=key)["Body"]
+            except Exception as exc:
+                if self._is_missing(exc):
+                    raise Missing(key) from exc
+                raise
+            h = Hasher()
+            try:
+                while block := body.read(DIGEST_CHUNK):
+                    h.update(block)
+            finally:
+                body.close()
+            return h.digests()
+        return await self._run(run)
 
     def presign(self, key: str, filename: str | None = None, expires: int | None = None) -> str:
         params: dict[str, Any] = {"Bucket": self.bucket, "Key": key}

@@ -357,15 +357,21 @@ class Resolver(Generic[U]):
         progress = progress or Progress()
         urn = await self.canonicalize(urn)
         name = urn.canonical()
+        async with self._urn_lock(name):
+            held = await self._ensure_locked(urn, name, refresh, progress)
+            if fmt:
+                held.wanted = fmt.lower()
+                if held.wanted not in held.objects and self._overrides("fetch_form"):
+                    held = await self._add_form(held, held.wanted, progress)
+            return held
+
+    @contextlib.asynccontextmanager
+    async def _urn_lock(self, name: str):
+        """One writer per URN: live fetches and maintenance passes take the same lock."""
         lock = self._locks.setdefault(name, asyncio.Lock())
         try:
             async with lock:
-                held = await self._ensure_locked(urn, name, refresh, progress)
-                if fmt:
-                    held.wanted = fmt.lower()
-                    if held.wanted not in held.objects and self._overrides("fetch_form"):
-                        held = await self._add_form(held, held.wanted, progress)
-                return held
+                yield
         finally:
             if not lock.locked() and not getattr(lock, "_waiters", None):
                 self._locks.pop(name, None)
@@ -599,52 +605,93 @@ class Resolver(Generic[U]):
             if limit is not None and n >= limit:
                 return
 
+    async def _each(self, limit: int | None, concurrency: int | None, one) -> None:
+        """Run ``one(key)`` over every meta object, ``concurrency`` at a time.
+
+        A pass is bound by reading held bytes back from S3, one object per
+        record; running several at once overlaps those reads. Keys are listed
+        lazily, so no more than ``concurrency`` records are in flight.
+        """
+        n = max(1, concurrency or self.settings.maintenance_concurrency)
+        gate = asyncio.Semaphore(n)
+
+        async def run(key: str) -> None:
+            try:
+                await one(key)
+            finally:
+                gate.release()
+
+        async with asyncio.TaskGroup() as tg:
+            async for key in self._metas(limit):
+                await gate.acquire()
+                tg.create_task(run(key))
+
     async def rebuild(self, *, force: bool = False, limit: int | None = None,
-                      progress: Progress | None = None) -> Report:
+                      progress: Progress | None = None, concurrency: int | None = None) -> Report:
         """Re-derive every held copy whose meta predates meta_version, from its bytes.
 
         No upstream request is made: a copy ``describe`` cannot rebuild is
-        counted, not refetched. ``force`` rebuilds current ones too.
+        counted, not refetched. ``force`` rebuilds current ones too. Each record
+        is rebuilt under its URN's lock, so a live fetch of the same URN waits.
         """
         progress = progress or Progress()
         report = Report("rebuild")
-        async for key in self._metas(limit):
+
+        async def one(key: str) -> None:
             report.bump("seen")
+            try:
+                await self._rebuild_one(key, force, report)
+            except Exception as exc:  # noqa: BLE001 -- one bad record must not stop the pass
+                report.bump("failed")
+                report.problem(key=key, error=f"{type(exc).__name__}: {exc}"[:300])
+            progress(stage="rebuilding", **report.counts)
+
+        await self._each(limit, concurrency, one)
+        return report
+
+    async def _rebuild_one(self, key: str, force: bool, report: Report) -> None:
+        meta = await self.store.get_json(key)
+        held, state = self._state(meta)
+        if state == "missing":
+            report.bump("unreadable")
+            return
+        if state in ("fresh", "expired") and not force:
+            report.bump("current")
+            return
+        urn = self.urn_from_meta(key, meta)
+        if urn is None:
+            report.bump("unaddressable")
+            report.problem(key=key, why="no URN recoverable from this meta")
+            return
+        async with self._urn_lock(urn.canonical()):
+            # A live fetch may have rewritten it while this pass waited.
             meta = await self.store.get_json(key)
             held, state = self._state(meta)
-            if state == "missing":
-                report.bump("unreadable")
-                continue
             if state in ("fresh", "expired") and not force:
                 report.bump("current")
-                continue
-            urn = self.urn_from_meta(key, meta)
-            if urn is None:
-                report.bump("unaddressable")
-                report.problem(key=key, why="no URN recoverable from this meta")
-                continue
+                return
             try:
                 f = await self.describe(urn, meta)
                 if f is None:
                     report.bump("not_rebuildable")
-                    continue
+                    return
                 await self.commit(urn, f, rebuilt_from=meta)
                 report.bump("rebuilt")
-            except Exception as exc:  # noqa: BLE001 -- one bad record must not stop the pass
+            except Exception as exc:  # noqa: BLE001
                 report.bump("failed")
                 report.problem(key=key, urn=urn.canonical(), error=f"{type(exc).__name__}: {exc}"[:300])
-            progress(stage="rebuilding", **report.counts)
-        return report
 
-    async def verify(self, *, limit: int | None = None, progress: Progress | None = None) -> Report:
+    async def verify(self, *, limit: int | None = None, progress: Progress | None = None,
+                     concurrency: int | None = None) -> Report:
         """Re-hash every held object against the digests its meta recorded."""
         progress = progress or Progress()
         report = Report("verify")
-        async for key in self._metas(limit):
+
+        async def one(key: str) -> None:
             held, state = self._state(await self.store.get_json(key))
             if held is None:
                 report.bump("not_kit_meta")
-                continue
+                return
             report.bump("records")
             for f in held.files:
                 report.bump("objects")
@@ -661,8 +708,9 @@ class Resolver(Generic[U]):
                 else:
                     report.bump("ok")
             progress(stage="verifying", **report.counts)
-        return report
 
+        await self._each(limit, concurrency, one)
+        return report
 
 __all__ = [
     "ChildrenPage", "Extra", "Fetched", "Malformed", "Report", "Resolver", "SearchPage",

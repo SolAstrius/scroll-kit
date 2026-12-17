@@ -4,8 +4,8 @@
     scroll-kit new foo-dl --nid foo            a new source service, ready to fill in
                                              (SCROLL_KIT_BUILDER, _REGISTRY, _NAMESPACE,
                                               _S3_SECRET set the deployment names)
-    scroll-kit maint http://foo-dl:8080 rebuild [--force] [--limit N] [--wait]
-    scroll-kit maint http://foo-dl:8080 verify  [--limit N] [--wait]
+    scroll-kit maint http://foo-dl:8080 rebuild [--force] [--limit N] [--concurrency N] [--wait]
+    scroll-kit maint http://foo-dl:8080 verify  [--limit N] [--concurrency N] [--wait]
     scroll-kit manifest http://foo-dl:8080
 """
 
@@ -211,6 +211,8 @@ def cmd_maint(a: argparse.Namespace) -> int:
         q.append("force=true")
     if a.limit:
         q.append(f"limit={a.limit}")
+    if a.concurrency:
+        q.append(f"concurrency={a.concurrency}")
     status, body = _http("POST", f"{base}/maintenance/{a.task}" + ("?" + "&".join(q) if q else ""))
     if status >= 400:
         print(json.dumps(body, indent=2))
@@ -250,6 +252,7 @@ def main(argv: list[str] | None = None) -> int:
     m.add_argument("task", choices=["rebuild", "verify"])
     m.add_argument("--force", action="store_true")
     m.add_argument("--limit", type=int)
+    m.add_argument("--concurrency", type=int, help="records worked on at once (default: the service's setting)")
     m.add_argument("--wait", action="store_true")
     m.set_defaults(fn=cmd_maint)
 

@@ -43,12 +43,14 @@ deployment and contract test.
 | `canonicalize(urn)` | the asked name is not the stored one (aliases are remembered with `remember_aliases = True`) |
 | `describe(urn, meta)` | re-derive a held copy from its bytes, without the network |
 | `search`, `children` | the source has them |
+| `form_for(urn, asked)`, `fetch_form(urn, held, fmt, progress)` | the source has other formats of one thing: a format asked for (`?format=`, or what `form_for` reads from the name) that the copy lacks is fetched and added to it |
 | `routes(router)` | service-specific routes |
 
 Class settings: `meta_version` (bump when parsing changes; held copies are
 re-described on next read or by `rebuild`), `ttl_s` (mutable sources; a failed
 refetch serves the held copy as `stale`), `sync_timeout` (answer 202 + job
-instead of holding the request), `stem_prefix` (when the URN is not a
+instead of holding the request; the job is polled at `/jobs/{id}` or
+`/download/jobs/{id}`), `stem_prefix` (when the URN is not a
 `RegistryUrn`).
 
 ## The catalogue

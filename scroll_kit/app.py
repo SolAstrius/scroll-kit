@@ -6,6 +6,7 @@
     GET  /search                    when the resolver implements search
     POST /download/{id}             fetch if needed; link + summary
     GET  /jobs/{job_id}             a background fetch or maintenance pass
+    GET  /download/jobs/{job_id}    the same, under the path mcp-gateway polls
     POST /maintenance/{task}        rebuild | verify, as a job
     GET  /urn/{id}/urls             I2Ls: every held form
     GET  /urn/{id}/resource         I2R: the bytes (redirect past stream_limit)
@@ -43,7 +44,7 @@ log = logging.getLogger("scroll_kit.app")
 
 
 def _held_body(resolver: Resolver, held: Held, fmt: str | None = None) -> dict[str, Any]:
-    url, fmt = resolver.link(held, fmt)
+    url, fmt = resolver.link(held, fmt or held.wanted)
     return {**held.summary(), "url": url, "format": fmt, "formats": sorted(held.objects)}
 
 
@@ -113,10 +114,17 @@ def serve(resolver: Resolver) -> FastAPI:
 
     @r.post("/download/{id:path}")
     async def download(id: str, refresh: bool = False, format: str | None = None) -> dict[str, Any]:
-        held = await resolver.resolve(resolver.parse(id), refresh=refresh)
-        return _held_body(resolver, held, format)
+        urn = resolver.parse(id)
+        fmt = resolver.form_for(urn, format)
+        held = await resolver.resolve(urn, refresh=refresh, fmt=fmt)
+        return _held_body(resolver, held, fmt)
 
+    # The second path is the one mcp-gateway already polls for its native
+    # sources, so a kit service needs only to be listed there. A finished fetch
+    # carries the link at the top level as well as under "result", which is
+    # where that poll reads it.
     @r.get("/jobs/{job_id}")
+    @r.get("/download/jobs/{job_id}", include_in_schema=False)
     async def job(job_id: str) -> JSONResponse:
         j = resolver.jobs.get(job_id)
         if j is None:
@@ -129,7 +137,8 @@ def serve(resolver: Resolver) -> FastAPI:
         if j.status == DONE:
             body: dict[str, Any] = j.as_dict()
             if isinstance(j.result, Held):
-                body["result"] = _held_body(resolver, j.result)
+                held_body = _held_body(resolver, j.result)
+                body = {**held_body, **body, "result": held_body}
             elif hasattr(j.result, "as_dict"):
                 body["result"] = j.result.as_dict()
             return JSONResponse(status_code=200, content=body)
@@ -156,8 +165,10 @@ def serve(resolver: Resolver) -> FastAPI:
 
     @r.api_route("/urn/{id:path}/resource", methods=["GET", "HEAD"], response_model=None)
     async def i2r(id: str, format: str | None = None) -> StreamingResponse | RedirectResponse:
-        held = await resolver.resolve(resolver.parse(id))
-        url, fmt = resolver.link(held, format)
+        urn = resolver.parse(id)
+        fmt = resolver.form_for(urn, format)
+        held = await resolver.resolve(urn, fmt=fmt)
+        url, fmt = resolver.link(held, fmt)
         key = held.objects[fmt]
         info = await resolver.store.head(key)
         if info is None or info.size > resolver.stream_limit:
@@ -204,8 +215,10 @@ def serve(resolver: Resolver) -> FastAPI:
     @r.api_route("/urn/{id:path}", methods=["GET", "HEAD"], response_model=None)
     async def i2l(id: str, redirect: bool = False, format: str | None = None,
                   refresh: bool = False) -> dict[str, Any] | RedirectResponse:
-        held = await resolver.resolve(resolver.parse(id), refresh=refresh)
-        body = _held_body(resolver, held, format)
+        urn = resolver.parse(id)
+        fmt = resolver.form_for(urn, format)
+        held = await resolver.resolve(urn, refresh=refresh, fmt=fmt)
+        body = _held_body(resolver, held, fmt)
         if redirect:
             return RedirectResponse(body["url"], status_code=302)
         return body

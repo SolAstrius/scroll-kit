@@ -157,6 +157,9 @@ class Held:
     #: Served although expired, because the refetch failed.
     stale: bool = False
     extra: dict[str, Any] = field(default_factory=dict)
+    #: The format the request that produced this asked for. Not stored: it
+    #: lets a finished job link what its caller wanted, not the primary.
+    wanted: str | None = None
 
     @property
     def key(self) -> str:

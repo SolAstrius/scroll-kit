@@ -363,3 +363,93 @@ async def test_gate_refuses_with_retry_after_while_cooling():
 
 def test_fake_library_is_a_library():
     assert FakeLibrary().stats()["delivered"] == 0
+
+
+# --- formats on demand and extras already held -------------------------------------
+
+
+class FormsResolver(ToyResolver):
+    """Holds txt; an "md" form is fetched when asked for and written beside the primary."""
+
+    form_calls = 0
+
+    async def fetch_form(self, urn, held, fmt, progress):
+        if fmt != "md":
+            return None
+        type(self).form_calls += 1
+        spool = self.spool(urn, "md")
+        await spool.open()
+        await spool.write(b"# " + urn.name.encode())
+        await spool.finish()
+        return Extra(None, "md", raw=True, stored=spool.digests)
+
+    async def describe(self, urn, meta):
+        if not meta or meta.get("kit") != 1:
+            return None
+        return Fetched(record=Record(title="Rebuilt"), format="txt", body=None,
+                       extras={role: Extra(None, key.rsplit(".", 1)[-1], raw=key.startswith("raw/"))
+                               for role, key in meta["objects"].items() if role != meta["format"]})
+
+
+def make_forms(up: Upstream_ | None = None) -> tuple[FormsResolver, Upstream_]:
+    up = up or Upstream_()
+    return bind(FormsResolver(http=httpx.AsyncClient(transport=httpx.MockTransport(up.handler)))), up
+
+
+async def test_a_format_asked_for_is_fetched_once_and_kept():
+    r, up = make_forms()
+    held = await r.ensure(r.parse("Abc"), fmt="md")
+    assert held.objects["md"] == "raw/toy/abc.md" and held.wanted == "md"
+    assert r.link(held, "md")[0].startswith("memory://raw/toy/abc.md")
+    assert any(f.role == "md" and len(f.sha256) == 64 for f in r.library.bundles[-1].files)
+    again = await r.ensure(r.parse("Abc"), fmt="md")
+    assert again.cached and FormsResolver.form_calls == 1 and up.calls == 1
+    assert (await r.ensure(r.parse("Abc"), fmt="pdf")).objects.keys() == held.objects.keys()
+
+
+async def test_a_rebuild_keeps_held_forms_without_rereading_them():
+    r, up = make_forms()
+    await r.ensure(r.parse("Abc"), fmt="md")
+    FormsResolver.meta_version = 2
+    try:
+        held = await r.ensure(r.parse("Abc"))
+    finally:
+        FormsResolver.meta_version = 1
+    assert held.record.title == "Rebuilt" and set(held.objects) == {"txt", "html", "md"} and up.calls == 1
+    assert {f.role for f in held.files} == {"primary", "html", "md"}
+
+
+async def test_an_extra_from_disk_is_stored(tmp_path):
+    class DiskResolver(ToyResolver):
+        async def fetch(self, urn, progress):
+            p = tmp_path / "x.bin"
+            p.write_bytes(b"big")
+            return Fetched(record=Record(title="d"), format="txt", body=b"t", extras={"bin": Extra(p, "bin")})
+
+    r = bind(DiskResolver(http=httpx.AsyncClient(transport=httpx.MockTransport(Upstream_().handler))))
+    held = await r.ensure(r.parse("Abc"))
+    assert await r.store.get(held.objects["bin"]) == b"big"
+
+
+def test_a_format_on_demand_through_the_gateway_job_path():
+    up = Upstream_()
+    up.delay = 0.2
+    r, _ = make_forms(up)
+    FormsResolver.sync_timeout = 0.01
+    try:
+        with TestClient(serve(r)) as c:
+            first = c.get("/urn/urn:toy:Slow", params={"format": "md"})
+            assert first.status_code == 202
+            job_id = first.json()["job_id"]
+            for _ in range(100):
+                j = c.get(f"/download/jobs/{job_id}")
+                if j.status_code != 202:
+                    break
+                import time
+                time.sleep(0.02)
+            body = j.json()
+            assert j.status_code == 200 and body["status"] == "done"
+            assert body["url"].startswith("memory://raw/toy/slow.md") and body["result"]["format"] == "md"
+            assert "formats_on_demand" in c.get("/manifest").json()["capabilities"]
+    finally:
+        FormsResolver.sync_timeout = None

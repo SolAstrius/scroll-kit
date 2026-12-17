@@ -27,6 +27,8 @@ Subclass hooks, all optional except ``fetch``::
     describe(urn, meta) -> Fetched | None   re-derive from held bytes, no network
     urn_from_meta(key, meta) -> U | None    for meta written before the kit
     search(q, limit=, params=) -> SearchPage
+    form_for(urn, asked) -> str | None      which format a request wants (default: ?format=)
+    fetch_form(urn, held, fmt, progress)    another format of a held copy, on demand
     children(urn, limit=, offset=) -> ChildrenPage
     routes(router)                          extra routes, registered before the catch-all
     start() / stop()                        own clients; call super()
@@ -75,11 +77,20 @@ def content_type_for(fmt: str) -> str:
 
 @dataclass
 class Extra:
-    """A further form of the thing, stored at ``<name>/<stem>.<ext>``."""
+    """A further form of the thing, stored at ``<name>/<stem>.<ext>``.
 
-    data: bytes
+    ``data`` is bytes, a file on disk, or None when the object is already at its
+    key (written through a spool, or held from before and only re-described);
+    ``stored`` then carries its digests if they are known. ``raw`` is for
+    another format of the primary object itself, which lives beside it at
+    ``raw/<stem>.<ext>`` rather than under a directory of its own name.
+    """
+
+    data: bytes | Path | None
     ext: str
     content_type: str | None = None
+    raw: bool = False
+    stored: Digests | None = None
 
 
 @dataclass
@@ -247,6 +258,14 @@ class Resolver(Generic[U]):
     async def search(self, q: str, *, limit: int, params: dict[str, str]) -> SearchPage:
         raise NotSupported(f"{self.service} has no search")
 
+    def form_for(self, urn: U, asked: str | None) -> str | None:
+        """The format a request wants: its ?format=, unless the resolver reads more (an r-component)."""
+        return asked
+
+    async def fetch_form(self, urn: U, held: Held, fmt: str, progress: Progress) -> Extra | None:
+        """Another format of a held copy, fetched when asked for; None when the source has none."""
+        return None
+
     async def children(self, urn: U, *, limit: int, offset: int) -> ChildrenPage:
         raise NotSupported(f"{self.service} has no children for {urn}")
 
@@ -274,6 +293,8 @@ class Resolver(Generic[U]):
             caps.append("children")
         if self._overrides("describe"):
             caps.append("rebuild")
+        if self._overrides("fetch_form"):
+            caps.append("formats_on_demand")
         if self.sync_timeout is not None:
             caps.append("jobs")
         return caps
@@ -326,61 +347,76 @@ class Resolver(Generic[U]):
         held, state = self._state(await self.store.get_json(urn.meta_key()))
         return held if state == "fresh" else None
 
-    async def ensure(self, urn: U, *, refresh: bool = False, progress: Progress | None = None) -> Held:
-        """A held copy of ``urn``, fetching it if there is no usable one."""
+    async def ensure(self, urn: U, *, refresh: bool = False, progress: Progress | None = None,
+                     fmt: str | None = None) -> Held:
+        """A held copy of ``urn``, fetching it if there is no usable one.
+
+        ``fmt`` names a format the caller wants; one the copy lacks is fetched
+        through ``fetch_form`` and added to it, under the same lock.
+        """
         progress = progress or Progress()
         urn = await self.canonicalize(urn)
         name = urn.canonical()
         lock = self._locks.setdefault(name, asyncio.Lock())
         try:
             async with lock:
-                with telemetry.span("scroll.ensure", **{"scroll.service": self.service, "scroll.nid": urn.nid,
-                                                       "scroll.urn": name}) as sp:
-                    meta = await self.store.get_json(urn.meta_key())
-                    held, state = self._state(meta)
-                    if state == "fresh" and not refresh:
-                        sp.set("scroll.cache", "hit")
-                        sp.set("scroll.format", held.format)
-                        return held
-                    if state in ("outdated", "legacy") and not refresh:
-                        with telemetry.span("scroll.describe", **{"scroll.service": self.service}):
-                            rebuilt = await self.describe(urn, meta)
-                        if rebuilt is not None:
-                            sp.set("scroll.cache", "rebuilt")
-                            return await self.commit(urn, rebuilt, rebuilt_from=meta)
-                    try:
-                        with telemetry.span("scroll.fetch", **{"scroll.service": self.service,
-                                                               "scroll.urn": name}) as fsp:
-                            try:
-                                fetched = await self.fetch(urn, progress)
-                            except ScrollError as exc:
-                                fsp.error(exc, exc.code)
-                                raise
-                    except (Upstream, httpx.TransportError) as exc:
-                        if held is not None:
-                            # An expired or outdated copy is still the thing; a
-                            # failed refetch should cost freshness, not the read.
-                            log.warning("refetch of %s failed (%s); serving the held copy", name, exc)
-                            sp.set("scroll.cache", "stale")
-                            held.stale = True
-                            return held
-                        raise
-                    sp.set("scroll.cache", "miss" if state == "missing" else state)
-                    return await self.commit(urn, fetched)
+                held = await self._ensure_locked(urn, name, refresh, progress)
+                if fmt:
+                    held.wanted = fmt.lower()
+                    if held.wanted not in held.objects and self._overrides("fetch_form"):
+                        held = await self._add_form(held, held.wanted, progress)
+                return held
         finally:
             if not lock.locked() and not getattr(lock, "_waiters", None):
                 self._locks.pop(name, None)
 
-    async def resolve(self, urn: U, *, refresh: bool = False) -> Held:
+    async def _ensure_locked(self, urn: U, name: str, refresh: bool, progress: Progress) -> Held:
+        with telemetry.span("scroll.ensure", **{"scroll.service": self.service, "scroll.nid": urn.nid,
+                                               "scroll.urn": name}) as sp:
+            meta = await self.store.get_json(urn.meta_key())
+            held, state = self._state(meta)
+            if state == "fresh" and not refresh:
+                sp.set("scroll.cache", "hit")
+                sp.set("scroll.format", held.format)
+                return held
+            if state in ("outdated", "legacy") and not refresh:
+                with telemetry.span("scroll.describe", **{"scroll.service": self.service}):
+                    rebuilt = await self.describe(urn, meta)
+                if rebuilt is not None:
+                    sp.set("scroll.cache", "rebuilt")
+                    return await self.commit(urn, rebuilt, rebuilt_from=meta)
+            try:
+                with telemetry.span("scroll.fetch", **{"scroll.service": self.service,
+                                                       "scroll.urn": name}) as fsp:
+                    try:
+                        fetched = await self.fetch(urn, progress)
+                    except ScrollError as exc:
+                        fsp.error(exc, exc.code)
+                        raise
+            except (Upstream, httpx.TransportError) as exc:
+                if held is not None:
+                    # An expired or outdated copy is still the thing; a
+                    # failed refetch should cost freshness, not the read.
+                    log.warning("refetch of %s failed (%s); serving the held copy", name, exc)
+                    sp.set("scroll.cache", "stale")
+                    held.stale = True
+                    return held
+                raise
+            sp.set("scroll.cache", "miss" if state == "missing" else state)
+            return await self.commit(urn, fetched)
+
+    async def resolve(self, urn: U, *, refresh: bool = False, fmt: str | None = None) -> Held:
         """``ensure`` as a route calls it: inline, or as a job when ``sync_timeout`` is set."""
         if self.sync_timeout is None:
-            return await self.ensure(urn, refresh=refresh)
-        if not refresh and (held := await self.cached(urn)) is not None:
+            return await self.ensure(urn, refresh=refresh, fmt=fmt)
+        held = None if refresh else await self.cached(urn)
+        if held is not None and (not fmt or fmt.lower() in held.objects or not self._overrides("fetch_form")):
+            held.wanted = fmt.lower() if fmt else None
             return held
         from .errors import Pending
 
-        job = self.jobs.submit(f"fetch:{urn.canonical()}",
-                               lambda progress: self.ensure(urn, refresh=refresh, progress=progress))
+        key = f"fetch:{urn.canonical()}" + (f"?format={fmt.lower()}" if fmt else "")
+        job = self.jobs.submit(key, lambda progress: self.ensure(urn, refresh=refresh, progress=progress, fmt=fmt))
         await self.jobs.wait(job, self.sync_timeout)
         if job.status == DONE:
             return job.result
@@ -438,8 +474,12 @@ class Resolver(Generic[U]):
                 await put_side("content", target.content_key(), json.dumps(f.content, ensure_ascii=False).encode(),
                                "json", "application/json")
             for role, x in f.extras.items():
-                await put_side(role, target.extra_key(role, x.ext), x.data, x.ext,
-                               x.content_type or content_type_for(x.ext))
+                k = target.raw_key(x.ext) if x.raw else target.extra_key(role, x.ext)
+                ct = x.content_type or content_type_for(x.ext)
+                d = await self._store_extra(k, x, ct, rebuilt_from, target)
+                objects[role] = k
+                files.append(FileRef(key=k, format=x.ext, size_bytes=d.size, sha256=d.sha256, md5=d.md5,
+                                     sha1=d.sha1, content_type=ct, role=role))
 
             record = f.record.model_copy(update={
                 "format": f.record.format or f.format,
@@ -467,6 +507,41 @@ class Resolver(Generic[U]):
 
         await self._ingest(target, held, aliases, rebuilt)
         return held
+
+    async def _store_extra(self, key: str, x: Extra, ct: str, known_from: dict[str, Any] | None, urn: U) -> Digests:
+        if isinstance(x.data, bytes):
+            return await self.store.put(key, x.data, ct)
+        if isinstance(x.data, Path):
+            return await self.store.put_file(key, x.data, ct)
+        d = x.stored or self._known_digests(known_from, key)
+        if d is not None:
+            return d
+        try:
+            return await self.store.digest(key)
+        except Missing:
+            raise ScrollError(f"{self.service}: {key} was said to be held, and it is not there", urn=urn.canonical())
+
+    async def _add_form(self, held: Held, fmt: str, progress: Progress) -> Held:
+        """Fetch one more format of a held copy, store it beside the others, re-record and re-ingest."""
+        target = self.parse(held.urn)
+        with telemetry.span("scroll.fetch", **{"scroll.service": self.service, "scroll.urn": held.urn,
+                                               "scroll.format": fmt}):
+            x = await self.fetch_form(target, held, fmt, progress)
+        if x is None:
+            return held
+        key = target.raw_key(x.ext) if x.raw else target.extra_key(fmt, x.ext)
+        ct = x.content_type or content_type_for(x.ext)
+        d = await self._store_extra(key, x, ct, None, target)
+        files = [f for f in held.files if f.role != fmt]
+        files.append(FileRef(key=key, format=x.ext, size_bytes=d.size, sha256=d.sha256, md5=d.md5, sha1=d.sha1,
+                             content_type=ct, role=fmt))
+        added = Held(urn=held.urn, record=held.record, format=held.format, objects={**held.objects, fmt: key},
+                     files=files, identifiers=held.identifiers, relations=held.relations,
+                     fetched_at=held.fetched_at, meta_version=held.meta_version, cached=False,
+                     extra=held.extra, wanted=fmt)
+        await self.store.put_json(target.meta_key(), added.to_meta())
+        await self._ingest(target, added, [], False)
+        return added
 
     @staticmethod
     def _known_digests(meta: dict[str, Any] | None, key: str) -> Digests | None:

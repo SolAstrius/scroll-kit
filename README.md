@@ -91,5 +91,5 @@ contracts are versioned separately: `scroll-resolver/1` (routes) and
 Each release attaches its wheel to the GitHub release. Services pin that URL:
 
 ```toml
-dependencies = ["scroll-kit @ https://github.com/SolAstrius/scroll-kit/releases/download/v0.2.0/scroll_kit-0.2.0-py3-none-any.whl"]
+dependencies = ["scroll-kit @ https://github.com/SolAstrius/scroll-kit/releases/download/v0.2.1/scroll_kit-0.2.1-py3-none-any.whl"]
 ```

@@ -1,6 +1,6 @@
 [project]
 name = "scroll-kit"
-version = "0.1.0"
+version = "0.2.0"
 description = "The framework every Scroll source service is built on"
 readme = "README.md"
 authors = [{ name = "Sol Astrius Phoenix" }]

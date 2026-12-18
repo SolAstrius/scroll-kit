@@ -1,5 +1,5 @@
 # GENERATED — do not edit here.
-# Source: base-images/shared/scroll_urn.py  sha256:e1650d0296e34afa
+# Source: base-images/shared/scroll_urn.py  sha256:2516a8117069dd21
 # Change it there and run base-images/shared/sync.sh.
 
 """URN sources: the registry lives in the database; this is the client.
@@ -363,6 +363,29 @@ SEED: tuple[Source, ...] = (
                  "robots.txt allows a generic agent (Allow: / for User-agent: *) "
                  "while signalling ai-train=no: held for reading and search, "
                  "which is the use it grants."),
+
+    Source("cyberleninka", "cyberleninka", "document", "leninka_dl",
+           (("slug",),),
+           stem="cyberleninka/{slug}", raw_ext="html",
+           # The recognised text is in the article page itself. The PDF is
+           # another format of the same article (raw/cyberleninka/<slug>.pdf),
+           # fetched when asked for; page images have not been wired up for it.
+           has_pages=False,
+           web="https://cyberleninka.ru/article/n/{slug}",
+           notes="NOT a registered NID; the same squat as urn:mw:. The slug is "
+                 "the last segment of cyberleninka.ru/article/n/<slug>. "
+                 "CyberLeninka made it from the title once and froze it: "
+                 "onkoimmunologiya-gemoblasto3y belongs to a record whose title "
+                 "reads 'гемобластозы', so a slug is never shown as a title, "
+                 "matched on or rebuilt. Case-sensitive. The site's numeric id "
+                 "also resolves (/article/n/<num> redirects to the slug) and "
+                 "leninka-dl records it as another spelling. The page states no "
+                 "DOI and most articles have none; leninka-dl links the ones it "
+                 "can establish to urn:doi: as the same text (DataCite for the "
+                 "DOIs CyberLeninka registered itself, a DOI printed in the "
+                 "article's header checked against its registry record, "
+                 "otherwise an agreeing Crossref record in the same journal "
+                 "and year). CC BY, so attribution is owed on export."),
 
     # ---- virtual: generated, never stored ----------------------------------
     Source("scroll", "scroll", "virtual", "library",

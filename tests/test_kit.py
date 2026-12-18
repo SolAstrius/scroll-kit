@@ -480,3 +480,111 @@ def test_a_format_on_demand_through_the_gateway_job_path():
             assert "formats_on_demand" in c.get("/manifest").json()["capabilities"]
     finally:
         FormsResolver.sync_timeout = None
+
+
+# --- upstream.browser ---------------------------------------------------------------
+
+
+def test_browser_client_hints_and_target_follow_the_user_agent():
+    from scroll_kit.upstream.browser import browser_headers, client_hints, impersonation_target
+
+    mac = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{}.0.0.0 Safari/537.36"
+    # The lists Chrome 131 and 124 are known to send.
+    assert client_hints(mac.format(131), ("Chromium", "Google Chrome"))["sec-ch-ua"] == (
+        '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"')
+    assert client_hints(mac.format(124), ("Chromium", "Google Chrome"))["sec-ch-ua"] == (
+        '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"')
+    # Helium 0.23 (Chromium 159), as it was seen to send them.
+    assert client_hints(mac.format(159), ("Chromium", "Google Chrome"))["sec-ch-ua"] == (
+        '"Google Chrome";v="159", "Not/A)Brand";v="8", "Chromium";v="159"')
+    hints = client_hints(mac.format(159))
+    assert hints["sec-ch-ua-platform"] == '"macOS"' and hints["sec-ch-ua-mobile"] == "?0"
+    assert '"Chromium";v="159"' in hints["sec-ch-ua"] and hints["sec-ch-ua"].count(";v=") == 2
+    h = browser_headers(mac.format(159))
+    assert h["user-agent"] == mac.format(159) and list(h)[:3] == ["sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform"]
+
+    have = ["chrome131", "chrome133a", "chrome151", "chrome151_macos", "chrome154", "chrome131_android", "firefox135"]
+    assert impersonation_target(mac.format(159), have) == "chrome154"
+    assert impersonation_target(mac.format(152), have) == "chrome151_macos"
+    assert impersonation_target(mac.format(152).replace("Macintosh; Intel Mac OS X 10_15_7", "X11; Linux x86_64"),
+                                have) == "chrome151"
+    assert impersonation_target(mac.format(100), have) == "chrome131"
+    assert impersonation_target(mac.format(159)).startswith("chrome")  # what curl_cffi really offers
+    with pytest.raises(ValueError):
+        impersonation_target("Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0", have)
+
+
+async def test_browser_transport_carries_httpx_requests():
+    """Against a local server: headers in Chrome's order, cookies and redirects left to httpx, bodies decoded once."""
+    import gzip
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from scroll_kit.upstream.browser import browser_client
+
+    seen: list[tuple[str, list[str], dict[str, str]]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def _reply(self, status: int, body: bytes = b"", **headers: str) -> None:
+            self.send_response(status)
+            for k, v in headers.items():
+                self.send_header(k.replace("_", "-"), v)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            seen.append((self.path, [k.lower() for k in self.headers], {k.lower(): v for k, v in self.headers.items()}))
+            if self.path == "/start":
+                self._reply(302, Location="/page", Set_Cookie="sg=ok; Path=/")
+            else:
+                self._reply(200, gzip.compress("страница".encode()), Content_Type="text/plain; charset=utf-8",
+                            Content_Encoding="gzip")
+
+        def do_POST(self) -> None:
+            n = int(self.headers["Content-Length"])
+            seen.append((self.path, [k.lower() for k in self.headers], {"body": self.rfile.read(n).decode()}))
+            self._reply(200, b"{}", Content_Type="application/json")
+
+        def log_message(self, *a) -> None:
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36"
+    try:
+        async with browser_client(ua) as http:
+            r = await http.get(f"{base}/start")
+            assert r.status_code == 200 and r.text == "страница" and str(r.url).endswith("/page")
+            await http.post(f"{base}/api", json={"q": "x"}, headers={"Origin": base})
+    finally:
+        server.shutdown()
+    (_, _, start), (_, order, page), (_, post_order, post) = seen
+    assert start["user-agent"] == ua and "cookie" not in start
+    assert page["cookie"] == "sg=ok" and page["accept-encoding"] == "gzip, deflate, br, zstd"
+    wanted = ["sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform", "upgrade-insecure-requests", "user-agent",
+              "accept", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-user", "sec-fetch-dest", "accept-encoding",
+              "accept-language", "cookie"]
+    # (`priority` is an HTTP/2 header; over this HTTP/1.1 server it is not sent.)
+    assert [h for h in order if h in wanted] == wanted
+    assert post["body"] == '{"q":"x"}' and "origin" in post_order
+
+
+async def test_resolver_gets_a_browser_client_only_when_asked():
+    from scroll_kit import KitSettings as S
+
+    plain = bind(ToyResolver(S()))
+    await plain.start()
+    assert plain.browser is None
+    await plain.stop()
+    ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
+    r = bind(ToyResolver(S(browser_user_agent=ua, browser_brands="Chromium, Google Chrome",
+                          browser_headers={"Accept": "text/html,image/jxl"})))
+    await r.start()
+    try:
+        assert r.browser.headers["user-agent"] == ua and "Google Chrome" in r.browser.headers["sec-ch-ua"]
+        assert "bot" in r.http.headers["user-agent"] and r.browser.headers["accept"] == "text/html,image/jxl"
+    finally:
+        await r.stop()
+    assert r.browser is None

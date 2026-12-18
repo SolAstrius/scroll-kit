@@ -1,6 +1,6 @@
 [project]
 name = "scroll-kit"
-version = "0.2.1"
+version = "0.3.0"
 description = "The framework every Scroll source service is built on"
 readme = "README.md"
 authors = [{ name = "Sol Astrius Phoenix" }]
@@ -29,11 +29,13 @@ otel = [
     "opentelemetry-instrumentation-botocore>=0.51b0",
 ]
 
+browser = ["curl_cffi>=0.17"]
+
 [project.scripts]
 scroll-kit = "scroll_kit.scaffold:main"
 
 [dependency-groups]
-dev = ["pytest>=8.4", "pytest-asyncio>=1.2", "ruff>=0.14"]
+dev = ["pytest>=8.4", "pytest-asyncio>=1.2", "ruff>=0.14", "curl_cffi>=0.17"]
 
 [build-system]
 requires = ["hatchling>=1.27"]

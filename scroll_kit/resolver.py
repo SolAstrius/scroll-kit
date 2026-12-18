@@ -193,6 +193,8 @@ class Resolver(Generic[U]):
         self.store: Store = store  # type: ignore[assignment]  -- set in start() when None
         self.library: Library = library  # type: ignore[assignment]
         self.http: httpx.AsyncClient = http  # type: ignore[assignment]
+        #: A client that presents as the browser of ``settings.browser_user_agent``; None when that is unset.
+        self.browser: httpx.AsyncClient | None = None
         self.jobs = Jobs(self.settings.max_concurrent_fetches, self.settings.job_retention_s)
         self._owned: list[Any] = []
         self._locks: dict[str, asyncio.Lock] = {}
@@ -213,12 +215,20 @@ class Resolver(Generic[U]):
         if self.http is None:
             self.http = http_client(self.service, self.version, s.contact)
             self._owned.append(self.http)
+        if self.browser is None and s.browser_user_agent:
+            from .upstream.browser import browser_client
+
+            brands = tuple(b.strip() for b in s.browser_brands.split(",") if b.strip())
+            self.browser = browser_client(s.browser_user_agent, brands=brands, headers=s.browser_headers)
+            self._owned.append(self.browser)
 
     async def stop(self) -> None:
         await self.jobs.shutdown()
         for obj in reversed(self._owned):
             with contextlib.suppress(Exception):
                 await obj.aclose()
+            if obj is self.browser:
+                self.browser = None
         self._owned.clear()
 
     # =========================================================================

@@ -77,6 +77,17 @@ scroll-kit maint http://foo-dl:8080 verify --wait      # re-hash every held obje
 `scroll.ingest`, with `scroll.service`, `scroll.nid`, `scroll.urn`,
 `scroll.cache`, `scroll.format`, `scroll.bytes`, `scroll.error_code`.
 
+## A browser client
+
+Some upstreams answer only a browser. `pip install scroll-kit[browser]` and set
+`<PREFIX>_BROWSER_USER_AGENT` to a Chromium browser's User-Agent: the resolver
+then has `self.browser` beside `self.http`, an `httpx.AsyncClient` whose TLS and
+HTTP/2 handshake, client hints and header order are those of that Chrome
+version (`scroll_kit/upstream/browser.py`, over curl-impersonate). Without the
+setting `self.browser` is None, so a service writes `self.browser or self.http`
+for the upstream that needs it. `<PREFIX>_BROWSER_BRANDS` is `Chromium` by
+default and `Chromium,Google Chrome` for Chrome itself.
+
 ## Shared modules
 
 `scroll_kit/registry.py` and `scroll_kit/lang.py` are generated from

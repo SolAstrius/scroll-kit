@@ -4,7 +4,7 @@
 A service is one ``Resolver`` subclass and ``serve(resolver)``. See README.md.
 """
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 from .app import run, serve  # noqa: E402
 from .errors import (  # noqa: E402

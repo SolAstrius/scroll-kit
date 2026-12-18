@@ -42,4 +42,16 @@ class KitSettings(BaseSettings):
     #: URL and mailto: upstreams ask for one, and a bot without one gets blocked.
     contact: str = "+https://src.astrius.ink/scroll-kit"
 
+    #: A Chromium browser's User-Agent. When set, the resolver also gets
+    #: ``self.browser``: a client that is that browser on every layer (TLS and
+    #: HTTP/2 handshake, client hints, header order), for an upstream that
+    #: refuses anything else. Needs scroll-kit[browser]. ``self.http`` stays the
+    #: client that says who it is.
+    browser_user_agent: str | None = None
+    #: The brands in the browser's client hints: "Chromium" for a Chromium
+    #: build, "Chromium,Google Chrome" for Chrome itself.
+    browser_brands: str = "Chromium"
+    #: Default headers of the browser client that differ from stock Chromium's, as a JSON object.
+    browser_headers: dict[str, str] = {}
+
     otel_endpoint: str | None = None
